@@ -1,0 +1,60 @@
+# single-vllm：单进程、单 GPU 配置。多卡拓扑请在 mini-vllm 中配置。
+model: "Qwen3-0.6B"
+prompt: "Hello, my name is"
+max_new_tokens: 200
+temperature: 0.9
+top_p: 0.95
+top_k: 20
+
+# 执行与显存
+enforce_eager: true
+torch_compile: false
+compile_mode: "reduce-overhead"
+compile_dynamic: true
+dtype: "auto"
+context_len: 4096
+gpu_memory_utilization: 0.85
+attention_backend: "auto"       # auto / fa2 / torch
+
+# 连续批处理与调度
+max_num_seqs: 256
+max_num_batched_tokens: 8192
+mix_prefill_decode: true
+preemption_mode: "auto"         # auto / recompute / swap
+swap_threshold_tokens: 512
+priority_enable: false
+adaptive_budget_enable: false
+adaptive_budget_min: 512
+adaptive_budget_alpha: 0.5
+admission_policy: "default"     # default / conservative
+admission_gen_estimate: 256
+
+# Paged KV Cache 与前缀缓存
+kvcache_block_size: 256
+num_kvcache_blocks: 0           # 0=按可用显存自动计算
+prefix_backend: "hash"          # none / hash / radix；混合模型须用 none
+kv_cache_dtype: "auto"          # auto / fp8
+
+# KV 主机卸载
+offload_enable: false
+offload_host_blocks: 512
+
+# MoE：torch 后端适合 CPU 参考和小模型数值对照
+moe_backend: "auto"             # auto / cutlass / triton / torch
+expert_offload_enable: false
+expert_offload_cache_size: 8    # 0=全量常驻；>0=有界 LRU
+expert_offload_pin_memory: true
+expert_offload_prefetch: true
+
+# 全链路观测：Prometheus + 有界 trace + 可选 JSONL
+observability_enable: true
+trace_capacity: 8192
+trace_jsonl: null
+
+# n-gram 投机解码；混合模型当前须保持 none
+spec_algorithm: "none"
+spec_num_draft_tokens: 4
+spec_ngram_window: 3
+
+# 在线权重量化；混合模型当前须保持 none
+weight_quant: "none"            # none / w8a16

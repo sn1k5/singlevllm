@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import ClassVar, Literal
+
+from transformers import AutoConfig, PretrainedConfig
+
+
+def _is_moe_config(cfg: PretrainedConfig) -> bool:
+    # Lazy import keeps lightweight configuration tools independent of model modules.
+    from .compute.models.registry import is_moe
+
+    return is_moe(cfg)
+
+
+@dataclass
+class EngineConfig:
+    """单进程、单 GPU 推理配置。
+
+    调度、KV Cache、投机解码、量化与专家卸载均在同一进程完成。
+    ``tp_size`` 等字段只是供共享模型层使用的只读单位元组常量，
+    不属于公开配置；多卡拓扑由 mini-vllm 项目负责。
+    """
+
+    model: str
+
+    context_len: int = 4096
+    max_num_seqs: int = 256
+    max_num_batched_tokens: int = 8192
+    mix_prefill_decode: bool = True
+
+    kvcache_block_size: int = 256
+    gpu_memory_utilization: float = 0.9
+    num_kvcache_blocks: int = 0
+    prefix_backend: str = "hash"
+
+    enforce_eager: bool = True
+    torch_compile: bool = False
+    compile_mode: str = "reduce-overhead"
+    compile_dynamic: bool = True
+    dtype: str = "auto"
+
+    # Internal size-one topology used by shared model/layer implementations.
+    tp_size: ClassVar[int] = 1
+    pp_size: ClassVar[int] = 1
+    dp_size: ClassVar[int] = 1
+    enable_ep: ClassVar[bool] = False
+
+    moe_backend: Literal["auto", "cutlass", "triton", "torch"] = "auto"
+
+    # ---- KV offload（HBM → 主机内存，仅 tp=pp=1 单进程可用）----
+    offload_enable: bool = False
+    offload_host_blocks: int = 1024
+
+    # ---- 专家权重卸载：CPU 持有全量，GPU 有界 LRU 缓存 ----
+    expert_offload_enable: bool = False
+    expert_offload_cache_size: int = 8  # 本进程的专家缓存数；0 = 全量常驻
+    expert_offload_pin_memory: bool = True
+    expert_offload_prefetch: bool = True
+
+    # ---- 全链路可观测：Prometheus + 有界 span + 可选 JSONL ----
+    observability_enable: bool = True
+    trace_capacity: int = 8192
+    trace_jsonl: str | None = None
+
+    # ---- 调度策略 ----
+    preemption_mode: Literal["auto", "recompute", "swap"] = "auto"
+    swap_threshold_tokens: int = 512
+    priority_enable: bool = False
+    adaptive_budget_enable: bool = False
+    adaptive_budget_min: int = 512
+    adaptive_budget_alpha: float = 0.5
+    admission_policy: Literal["default", "conservative"] = "default"
+    admission_gen_estimate: int = 256
+
+    # ---- 投机解码 ----
+    spec_algorithm: Literal["none", "ngram"] = "none"
+    spec_num_draft_tokens: int = 4
+    spec_ngram_window: int = 3
+
+    # ---- 量化 ----
+    weight_quant: Literal["none", "w8a16"] = "none"
+    kv_cache_dtype: Literal["auto", "fp8"] = "auto"
+
+    # ---- 注意力后端 ----
+    attention_backend: Literal["auto", "fa2", "torch"] = "auto"
+
+    hf_config: PretrainedConfig = field(init=False)
+    is_moe: bool = field(init=False, default=False)
+
+    def __post_init__(self) -> None:
+        self.model = os.path.expanduser(self.model)
+        if not os.path.isdir(self.model):
+            raise FileNotFoundError(
+                f"Model path not found: {self.model}. "
+                "Use a local directory (e.g. ~/huggingface/Qwen3-0.6B)."
+            )
+        if self.kvcache_block_size % 256 != 0:
+            raise ValueError("kvcache_block_size must be a multiple of 256 (FA2 paged)")
+        if self.prefix_backend not in ("none", "hash", "radix"):
+            raise ValueError(
+                f"prefix_backend must be none|hash|radix, got {self.prefix_backend!r}"
+            )
+        if self.moe_backend not in ("auto", "cutlass", "triton", "torch"):
+            raise ValueError(
+                f"moe_backend must be auto|cutlass|triton|torch, got {self.moe_backend!r}"
+            )
+        self.hf_config = AutoConfig.from_pretrained(self.model, trust_remote_code=True)
+        from .compute.models.registry import is_hybrid, is_qwen4, validate_supported
+
+        validate_supported(self.hf_config)
+        self.is_moe = _is_moe_config(self.hf_config)
+        if self.expert_offload_enable and not self.is_moe:
+            raise ValueError("expert_offload_enable requires a MoE model")
+        if self.expert_offload_cache_size < 0:
+            raise ValueError("expert_offload_cache_size must be >= 0")
+        if self.trace_capacity < 16:
+            raise ValueError("trace_capacity must be >= 16")
+        if is_hybrid(self.hf_config):
+            # A prefix hit cannot reconstruct the convolution/recurrent state from KV alone.
+            # Reject silently incorrect combinations until block-level state snapshots exist.
+            if self.prefix_backend != "none":
+                raise ValueError("hybrid Qwen models currently require prefix_backend='none'")
+            if self.spec_algorithm != "none":
+                raise ValueError("hybrid Qwen models currently require spec_algorithm='none'")
+            if self.preemption_mode == "swap":
+                raise ValueError("hybrid Qwen models currently do not support recurrent-state swap")
+            self.enforce_eager = True
+            if self.weight_quant != "none":
+                raise ValueError("hybrid Qwen models currently require weight_quant='none'")
+            if is_qwen4(self.hf_config):
+                self.attention_backend = "torch"
+        text = getattr(self.hf_config, "text_config", self.hf_config)
+        self.context_len = min(
+            self.context_len,
+            getattr(text, "max_position_embeddings", self.context_len),
+        )
+        self._validate_model(text)
+        # MoE 可以进 Decode CUDA Graph：token 数按 captured BS 垫齐后，
+        # align / silu / sum / GEMM workspace 都按容量复用，不再逐步 cudaMalloc。
+        # 若环境仍要强制 eager：VLLM_MOE_FORCE_EAGER=1。
+        if self.is_moe and os.environ.get("VLLM_MOE_FORCE_EAGER", "0") in (
+            "1",
+            "true",
+            "True",
+        ):
+            self.enforce_eager = True
+
+    def _validate_model(self, text: PretrainedConfig) -> None:
+        """Validate fields that still matter without any sharding topology."""
+        if not self.is_moe:
+            return
+        moe_inter = getattr(text, "moe_intermediate_size", None)
+        if moe_inter is None or int(moe_inter) <= 0:
+            raise ValueError("MoE config requires a positive moe_intermediate_size")
+        n_experts = int(getattr(text, "num_experts", 0) or 0)
+        if n_experts <= 0:
+            raise ValueError("MoE config has num_experts <= 0")
+
+    @property
+    def world_size(self) -> int:
+        """The single local worker."""
+        return 1
+
+    @property
+    def num_gpus(self) -> int:
+        """The single visible GPU."""
+        return 1
+
+    @property
+    def block_size(self) -> int:
+        return self.kvcache_block_size
